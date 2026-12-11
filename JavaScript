@@ -1,0 +1,1105 @@
+/**
+ * ============================================================================
+ * 1. FIREBASE CONFIGURATION & INITIALIZATION
+ * ============================================================================
+ * Paste your Firebase project credentials below. 
+ * If left as "YOUR_API_KEY", the app seamlessly runs in Demo Mode (LocalStorage).
+ */
+const firebaseConfig = {
+    apiKey: "YOUR_API_KEY",
+    authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
+    projectId: "YOUR_PROJECT_ID",
+    storageBucket: "YOUR_PROJECT_ID.appspot.com",
+    messagingSenderId: "YOUR_SENDER_ID",
+    appId: "YOUR_APP_ID"
+};
+
+// Firebase v10+ Modular SDK Imports via CDN
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { 
+    getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged 
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { 
+    getFirestore, collection, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, 
+    onSnapshot, runTransaction, query, orderBy, serverTimestamp 
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const IS_FIREBASE_CONFIGURED = firebaseConfig.apiKey !== "YOUR_API_KEY";
+let app, auth, db;
+
+if (IS_FIREBASE_CONFIGURED) {
+    app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+}
+
+/**
+ * ============================================================================
+ * 2. APPLICATION STATE & MOCK DATA SEED
+ * ============================================================================
+ */
+let state = {
+    isDemo: !IS_FIREBASE_CONFIGURED,
+    currentUser: null, // { uid, name, email, role: 'super_admin'|'manager'|'staff', branch_id: 'all'|'warehouse'|'branch_1'|'branch_2' }
+    locations: [
+        { id: 'warehouse', name: 'المخزن الرئيسي', type: 'warehouse' },
+        { id: 'branch_1', name: 'فرع 1 - وسط البلد', type: 'branch' },
+        { id: 'branch_2', name: 'فرع 2 - التجمع', type: 'branch' }
+    ],
+    products: [],
+    transfers: [],
+    transferFilter: 'incoming' // 'incoming' | 'outgoing' | 'all'
+};
+
+// Initial Seed Data for Demo Mode
+const SEED_PRODUCTS = [
+    {
+        id: 'prod_1',
+        name: 'جاكيت جلد كلاسيك رجالي',
+        sku: 'JKT-101',
+        image: 'https://images.unsplash.com/photo-1551028719-00167b16eac5?w=400&q=80',
+        price: 1800,
+        offerPrice: 1350,
+        isOffer: true,
+        sizes: ['M', 'L', 'XL', 'XXL'],
+        // stock[locationId][size] = integer
+        stock: {
+            warehouse: { M: 15, L: 20, XL: 12, XXL: 5 },
+            branch_1: { M: 2, L: 1, XL: 3, XXL: 0 },
+            branch_2: { M: 0, L: 4, XL: 2, XXL: 1 }
+        },
+        // reservations: array of active holds
+        reservations: [
+            { id: 'res_101', locationId: 'branch_1', size: 'L', qty: 1, customer: 'فرع 2 (عميل أ. طارق)', createdAt: '2026-12-10 14:30' }
+        ]
+    },
+    {
+        id: 'prod_2',
+        name: 'حذاء رياضي جري خفيف',
+        sku: 'SHOE-405',
+        image: 'https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=400&q=80',
+        price: 1200,
+        offerPrice: null,
+        isOffer: false,
+        sizes: ['40', '41', '42', '43', '44'],
+        stock: {
+            warehouse: { '40': 10, '41': 12, '42': 8, '43': 6, '44': 4 },
+            branch_1: { '40': 1, '41': 2, '42': 0, '43': 1, '44': 0 },
+            branch_2: { '40': 2, '41': 0, '42': 3, '43': 2, '44': 1 }
+        },
+        reservations: []
+    },
+    {
+        id: 'prod_3',
+        name: 'قميص قطن أوكسفورد أزرق',
+        sku: 'SHT-209',
+        image: 'https://images.unsplash.com/photo-1596755094514-f87e34085b2c?w=400&q=80',
+        price: 650,
+        offerPrice: 499,
+        isOffer: true,
+        sizes: ['S', 'M', 'L', 'XL'],
+        stock: {
+            warehouse: { S: 25, M: 30, L: 20, XL: 10 },
+            branch_1: { S: 3, M: 4, L: 2, XL: 1 },
+            branch_2: { S: 1, M: 2, L: 0, XL: 2 }
+        },
+        reservations: [
+            { id: 'res_102', locationId: 'warehouse', size: 'M', qty: 2, customer: 'عميلة سارة محمود', createdAt: '2026-12-10 18:15' }
+        ]
+    }
+];
+
+const SEED_TRANSFERS = [
+    {
+        id: 'tr_1',
+        productId: 'prod_2',
+        productName: 'حذاء رياضي جري خفيف',
+        sku: 'SHOE-405',
+        fromLocation: 'warehouse',
+        toLocation: 'branch_1',
+        size: '42',
+        qty: 3,
+        status: 'pending', // 'pending' | 'approved' | 'shipped' | 'completed' | 'rejected'
+        notes: 'نفاد المقاس من الفرع',
+        requestedBy: 'مدير فرع 1',
+        createdAt: '2026-12-10 19:00'
+    }
+];
+
+/**
+ * ============================================================================
+ * 3. AUTHENTICATION & RBAC LOGIC
+ * ============================================================================
+ */
+document.getElementById('login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!IS_FIREBASE_CONFIGURED) {
+        showToast('يرجى إضافة مفاتيح Firebase في app.js أو استخدام أزرار وضع التجربة بالأسفل.', 'warning');
+        return;
+    }
+    const email = document.getElementById('login-email').value;
+    const password = document.getElementById('login-password').value;
+    try {
+        await signInWithEmailAndPassword(auth, email, password);
+    } catch (err) {
+        showToast('خطأ في تسجيل الدخول: ' + err.message, 'error');
+    }
+});
+
+if (IS_FIREBASE_CONFIGURED) {
+    onAuthStateChanged(auth, async (user) => {
+        if (user) {
+            const userDoc = await getDoc(doc(db, 'users', user.uid));
+            if (userDoc.exists()) {
+                const userData = userDoc.data();
+                initSession({
+                    uid: user.uid,
+                    email: user.email,
+                    name: userData.name || user.email,
+                    role: userData.role || 'staff',
+                    branch_id: userData.branch_id || 'branch_1'
+                }, false);
+            } else {
+                showToast('حسابك غير مرتبط بصلاحيات في قاعدة البيانات (users).', 'error');
+            }
+        }
+    });
+}
+
+// Expose Demo Login globally for HTML onclick
+window.loginDemo = function(role, branchId) {
+    const roleNames = {
+        super_admin: 'مدير عام (Super Admin)',
+        manager: `مدير ${getLocationName(branchId)}`,
+        staff: `موظف مبيعات - ${getLocationName(branchId)}`
+    };
+    initSession({
+        uid: 'demo_' + role,
+        name: roleNames[role],
+        email: `${role}@demo.com`,
+        role: role,
+        branch_id: branchId
+    }, true);
+};
+
+window.logout = async function() {
+    if (!state.isDemo && auth) await signOut(auth);
+    state.currentUser = null;
+    document.getElementById('app-screen').classList.add('hidden');
+    document.getElementById('auth-screen').classList.remove('hidden');
+};
+
+function initSession(user, isDemo) {
+    state.currentUser = user;
+    state.isDemo = isDemo;
+
+    // Update UI Header
+    document.getElementById('auth-screen').classList.add('hidden');
+    document.getElementById('app-screen').classList.remove('hidden');
+    document.getElementById('user-name-display').textContent = user.name;
+    
+    const roleLabels = { super_admin: 'مدير عام', manager: 'مدير فرع / مخزن', staff: 'موظف مبيعات' };
+    document.getElementById('user-role-display').textContent = roleLabels[user.role];
+    document.getElementById('user-location-badge').textContent = 
+        user.branch_id === 'all' ? 'النطاق: جميع الفروع والمخزن' : `الموقع: ${getLocationName(user.branch_id)}`;
+
+    const modeBadge = document.getElementById('mode-indicator');
+    modeBadge.textContent = isDemo ? 'وضع التجربة (Local)' : 'متصل بـ Firebase Live';
+    modeBadge.className = isDemo 
+        ? 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800'
+        : 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800';
+
+    // Apply RBAC UI Restrictions
+    applyRBAC();
+
+    // Load Data & Subscribe to Real-time updates
+    if (isDemo) {
+        loadDemoData();
+    } else {
+        subscribeFirestore();
+    }
+    lucide.createIcons();
+}
+
+function applyRBAC() {
+    const role = state.currentUser.role;
+    const adminTabBtn = document.getElementById('tab-btn-admin');
+    const addProdBtn = document.getElementById('btn-add-product');
+    const scopeNotice = document.getElementById('admin-scope-notice');
+
+    if (role === 'staff') {
+        adminTabBtn.classList.add('hidden');
+    } else {
+        adminTabBtn.classList.remove('hidden');
+        if (role === 'manager') {
+            addProdBtn.classList.add('hidden'); // Only Super Admin creates new catalog items
+            scopeNotice.textContent = `صلاحية مدير فرع: يمكنك تعديل أرصدة (${getLocationName(state.currentUser.branch_id)}) فقط.`;
+        } else {
+            addProdBtn.classList.remove('hidden');
+            scopeNotice.textContent = 'صلاحية مدير عام: تحكم كامل في المنتجات، الأسعار، العروض، وأرصدة كافة الفروع.';
+        }
+    }
+}
+
+/**
+ * ============================================================================
+ * 4. REAL-TIME DATA SYNC (FIRESTORE & DEMO STORAGE)
+ * ============================================================================
+ */
+function loadDemoData() {
+    const savedProds = localStorage.getItem('inv_demo_products');
+    const savedTransfers = localStorage.getItem('inv_demo_transfers');
+    
+    state.products = savedProds ? JSON.parse(savedProds) : JSON.parse(JSON.stringify(SEED_PRODUCTS));
+    state.transfers = savedTransfers ? JSON.parse(savedTransfers) : JSON.parse(JSON.stringify(SEED_TRANSFERS));
+    
+    saveDemoData();
+    refreshAllViews();
+}
+
+function saveDemoData() {
+    localStorage.setItem('inv_demo_products', JSON.stringify(state.products));
+    localStorage.setItem('inv_demo_transfers', JSON.stringify(state.transfers));
+    refreshAllViews();
+}
+
+function subscribeFirestore() {
+    // Real-time Products listener
+    onSnapshot(collection(db, 'products'), (snapshot) => {
+        state.products = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+        refreshAllViews();
+    });
+
+    // Real-time Transfers listener
+    const qTransfers = query(collection(db, 'requests'), orderBy('createdAt', 'desc'));
+    onSnapshot(qTransfers, (snapshot) => {
+        state.transfers = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+        refreshAllViews();
+    });
+}
+
+function refreshAllViews() {
+    populateFilterDropdowns();
+    renderInventory();
+    renderTransfers();
+    renderReservations();
+    if (state.currentUser.role !== 'staff') {
+        renderAdminTable();
+    }
+    updateBadges();
+    lucide.createIcons();
+}
+
+/**
+ * ============================================================================
+ * 5. HELPER FUNCTIONS (STOCK & RESERVATION CALCULATIONS)
+ * ============================================================================
+ */
+function getLocationName(id) {
+    const loc = state.locations.find(l => l.id === id);
+    return loc ? loc.name : id;
+}
+
+// Calculates how many pieces of a specific size at a location are currently reserved
+function getReservedQty(product, locationId, size) {
+    if (!product.reservations) return 0;
+    return product.reservations
+        .filter(r => r.locationId === locationId && r.size === size)
+        .reduce((sum, r) => sum + Number(r.qty), 0);
+}
+
+// Available for sale/transfer = Physical Stock - Reserved Stock
+function getAvailableQty(product, locationId, size) {
+    const physical = (product.stock?.[locationId]?.[size]) || 0;
+    const reserved = getReservedQty(product, locationId, size);
+    return Math.max(0, physical - reserved);
+}
+
+function populateFilterDropdowns() {
+    const locSelect = document.getElementById('filter-location');
+    const currentLoc = locSelect.value;
+    locSelect.innerHTML = `<option value="all">كل الفروع والمخزن (متوفر)</option>` +
+        state.locations.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
+    if (currentLoc) locSelect.value = currentLoc;
+
+    // Collect all unique sizes across products
+    const allSizes = new Set();
+    state.products.forEach(p => p.sizes.forEach(s => allSizes.add(s)));
+    const sizeSelect = document.getElementById('filter-size');
+    const currentSize = sizeSelect.value;
+    sizeSelect.innerHTML = `<option value="all">كل المقاسات</option>` +
+        Array.from(allSizes).map(s => `<option value="${s}">مقاس ${s}</option>`).join('');
+    if (currentSize) sizeSelect.value = currentSize;
+}
+
+function updateBadges() {
+    // Active reservations count
+    const totalRes = state.products.reduce((acc, p) => acc + (p.reservations?.length || 0), 0);
+    document.getElementById('active-reservations-badge').textContent = totalRes;
+
+    // Incoming pending transfers for current user's branch
+    const myBranch = state.currentUser.branch_id;
+    const pendingIncoming = state.transfers.filter(t => 
+        (myBranch === 'all' || t.fromLocation === myBranch) && t.status === 'pending'
+    ).length;
+    
+    const trBadge = document.getElementById('pending-transfers-badge');
+    if (pendingIncoming > 0) {
+        trBadge.textContent = pendingIncoming;
+        trBadge.classList.remove('hidden');
+    } else {
+        trBadge.classList.add('hidden');
+    }
+}
+
+/**
+ * ============================================================================
+ * 6. VIEW A: LIVE INVENTORY & SEARCH RENDERER
+ * ============================================================================
+ */
+window.renderInventory = function() {
+    const queryStr = document.getElementById('search-input').value.trim().toLowerCase();
+    const filterLoc = document.getElementById('filter-location').value;
+    const filterSize = document.getElementById('filter-size').value;
+    const onlyOffers = document.getElementById('filter-offer').checked;
+
+    const filtered = state.products.filter(prod => {
+        const matchesText = prod.name.toLowerCase().includes(queryStr) || prod.sku.toLowerCase().includes(queryStr);
+        if (!matchesText) return false;
+        if (onlyOffers && !prod.isOffer) return false;
+        if (filterSize !== 'all' && !prod.sizes.includes(filterSize)) return false;
+
+        if (filterLoc !== 'all') {
+            // Check if selected location has > 0 physical stock in the filtered size (or any size)
+            const sizesToCheck = filterSize === 'all' ? prod.sizes : [filterSize];
+            const hasStock = sizesToCheck.some(sz => (prod.stock?.[filterLoc]?.[sz] || 0) > 0);
+            if (!hasStock) return false;
+        }
+        return true;
+    });
+
+    const grid = document.getElementById('inventory-grid');
+    if (filtered.length === 0) {
+        grid.innerHTML = `
+            <div class="col-span-full bg-white rounded-2xl p-12 text-center border border-slate-200">
+                <i data-lucide="package-x" class="w-12 h-12 text-slate-300 mx-auto mb-3"></i>
+                <h3 class="font-bold text-slate-700">لا توجد منتجات مطابقة لبحثك</h3>
+                <p class="text-sm text-slate-500 mt-1">جرب تغيير الفلاتر أو البحث بكلمة أخرى</p>
+            </div>`;
+        lucide.createIcons();
+        return;
+    }
+
+    grid.innerHTML = filtered.map(prod => {
+        const hasReservations = prod.reservations && prod.reservations.length > 0;
+        
+        return `
+        <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col justify-between hover:shadow-md transition">
+            <div>
+                <!-- Card Header: Image, Title, SKU, Pricing -->
+                <div class="p-4 flex gap-4 border-b border-slate-100">
+                    <img src="${prod.image || 'https://placehold.co/150x150?text=No+Image'}" alt="${prod.name}" 
+                        class="w-20 h-20 rounded-xl object-cover bg-slate-100 border border-slate-200 shrink-0">
+                    <div class="flex-1 min-w-0">
+                        <div class="flex items-start justify-between gap-2">
+                            <h3 class="font-bold text-slate-900 text-base truncate">${prod.name}</h3>
+                            ${prod.isOffer ? `<span class="shrink-0 bg-rose-100 text-rose-700 text-xs font-extrabold px-2.5 py-0.5 rounded-full border border-rose-200">عرض خاص 🔥</span>` : ''}
+                        </div>
+                        <div class="text-xs font-mono text-slate-500 mt-0.5">SKU: ${prod.sku}</div>
+                        
+                        <!-- Pricing -->
+                        <div class="mt-2 flex items-baseline gap-2">
+                            ${prod.isOffer && prod.offerPrice ? `
+                                <span class="text-lg font-extrabold text-rose-600">${prod.offerPrice} ج.م</span>
+                                <span class="text-xs line-through text-slate-400">${prod.price} ج.م</span>
+                            ` : `
+                                <span class="text-lg font-extrabold text-slate-800">${prod.price} ج.م</span>
+                            `}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Stock Matrix Table -->
+                <div class="p-4">
+                    <div class="text-xs font-bold text-slate-500 mb-2 flex items-center justify-between">
+                        <span>توزيع المقاسات المتاحة (المتاح الفعلي):</span>
+                    </div>
+                    <div class="overflow-x-auto rounded-xl border border-slate-200">
+                        <table class="w-full text-center text-xs">
+                            <thead>
+                                <tr class="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                                    <th class="py-2 px-3 text-right">الفرع / المخزن</th>
+                                    ${prod.sizes.map(sz => `<th class="py-2 px-2">${sz}</th>`).join('')}
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                ${state.locations.map(loc => `
+                                    <tr class="${loc.id === state.currentUser.branch_id ? 'bg-primary-50/40' : ''}">
+                                        <td class="py-2 px-3 text-right font-semibold text-slate-700 whitespace-nowrap">
+                                            ${loc.name}
+                                        </td>
+                                        ${prod.sizes.map(sz => {
+                                            const avail = getAvailableQty(prod, loc.id, sz);
+                                            const res = getReservedQty(prod, loc.id, sz);
+                                            let badgeClass = 'bg-slate-100 text-slate-400';
+                                            if (avail > 2) badgeClass = 'bg-emerald-100 text-emerald-800 font-bold';
+                                            else if (avail > 0) badgeClass = 'bg-amber-100 text-amber-800 font-bold';
+                                            
+                                            return `
+                                            <td class="py-2 px-2">
+                                                <span class="inline-block min-w-[26px] py-0.5 px-1.5 rounded-md ${badgeClass}">${avail}</span>
+                                                ${res > 0 ? `<span title="محجوز: ${res}" class="block text-[10px] text-amber-600 font-bold mt-0.5">(${res} محجوز)</span>` : ''}
+                                            </td>`;
+                                        }).join('')}
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <!-- Reservation Alerts -->
+                    ${hasReservations ? `
+                        <div class="mt-3 bg-amber-50 border border-amber-200 rounded-xl p-2.5 space-y-1">
+                            ${prod.reservations.map(r => `
+                                <div class="flex items-center gap-1.5 text-xs text-amber-900 font-medium">
+                                    <i data-lucide="bookmark" class="w-3.5 h-3.5 text-amber-600 shrink-0"></i>
+                                    <span>محجوز: <strong>${r.qty} قطعة</strong> مقاس <strong>${r.size}</strong> في (${getLocationName(r.locationId)}) لصالح <strong>${r.customer}</strong></span>
+                                </div>
+                            `).join('')}
+                        </div>
+                    ` : ''}
+                </div>
+            </div>
+
+            <!-- Quick Action Footer -->
+            <div class="px-4 py-3 bg-slate-50 border-t border-slate-100 flex gap-2">
+                <button onclick="openReserveModal('${prod.id}')" class="flex-1 bg-white hover:bg-amber-50 text-amber-700 border border-amber-300 font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
+                    <i data-lucide="bookmark-plus" class="w-4 h-4"></i>
+                    <span>حجز قطعة</span>
+                </button>
+                <button onclick="openTransferModal('${prod.id}')" class="flex-1 bg-primary-600 hover:bg-primary-700 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
+                    <i data-lucide="arrow-left-right" class="w-4 h-4"></i>
+                    <span>طلب من فرع آخر</span>
+                </button>
+            </div>
+        </div>`;
+    }).join('');
+    lucide.createIcons();
+};
+
+/**
+ * ============================================================================
+ * 7. RESERVATIONS WORKFLOW
+ * ============================================================================
+ */
+window.openReserveModal = function(productId) {
+    const prod = state.products.find(p => p.id === productId);
+    if (!prod) return;
+
+    document.getElementById('res-product-id').value = prod.id;
+    document.getElementById('res-product-name').textContent = prod.name;
+    document.getElementById('res-product-sku').textContent = `SKU: ${prod.sku}`;
+
+    const locSelect = document.getElementById('res-location');
+    locSelect.innerHTML = state.locations.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
+    if (state.currentUser.branch_id !== 'all') {
+        locSelect.value = state.currentUser.branch_id;
+    }
+
+    const sizeSelect = document.getElementById('res-size');
+    sizeSelect.innerHTML = prod.sizes.map(s => `<option value="${s}">${s}</option>`).join('');
+
+    updateReserveMaxQty();
+    document.getElementById('modal-reserve').classList.remove('hidden');
+};
+
+window.updateReserveMaxQty = function() {
+    const prodId = document.getElementById('res-product-id').value;
+    const locId = document.getElementById('res-location').value;
+    const size = document.getElementById('res-size').value;
+    const prod = state.products.find(p => p.id === prodId);
+    if (!prod) return;
+
+    const avail = getAvailableQty(prod, locId, size);
+    document.getElementById('res-available-hint').textContent = `(المتاح للحجز: ${avail})`;
+    const qtyInput = document.getElementById('res-qty');
+    qtyInput.max = avail;
+    qtyInput.value = avail > 0 ? 1 : 0;
+};
+
+document.getElementById('form-reserve').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prodId = document.getElementById('res-product-id').value;
+    const locationId = document.getElementById('res-location').value;
+    const size = document.getElementById('res-size').value;
+    const qty = parseInt(document.getElementById('res-qty').value, 10);
+    const customer = document.getElementById('res-customer').value.trim();
+
+    const prod = state.products.find(p => p.id === prodId);
+    const avail = getAvailableQty(prod, locationId, size);
+
+    if (qty <= 0 || qty > avail) {
+        showToast('الكمية المطلوبة غير متوفرة للحجز!', 'error');
+        return;
+    }
+
+    const newRes = {
+        id: 'res_' + Date.now(),
+        locationId,
+        size,
+        qty,
+        customer,
+        createdAt: new Date().toLocaleString('ar-EG', { hour12: true })
+    };
+
+    const updatedReservations = [...(prod.reservations || []), newRes];
+
+    if (state.isDemo) {
+        prod.reservations = updatedReservations;
+        saveDemoData();
+    } else {
+        await updateDoc(doc(db, 'products', prodId), { reservations: updatedReservations });
+    }
+
+    closeModal('modal-reserve');
+    document.getElementById('form-reserve').reset();
+    showToast('تم حجز القطعة بنجاح وخصمها من المتاح.', 'success');
+});
+
+function renderReservations() {
+    const tbody = document.getElementById('reservations-table-body');
+    const rows = [];
+
+    state.products.forEach(prod => {
+        (prod.reservations || []).forEach(res => {
+            rows.push(`
+                <tr class="hover:bg-slate-50">
+                    <td class="py-3.5 px-4 font-bold text-slate-800">${prod.name} <span class="block text-xs font-mono text-slate-400">${prod.sku}</span></td>
+                    <td class="py-3.5 px-4"><span class="bg-slate-100 px-2.5 py-1 rounded-md font-bold">${res.size}</span></td>
+                    <td class="py-3.5 px-4 font-bold text-amber-600">${res.qty}</td>
+                    <td class="py-3.5 px-4">${getLocationName(res.locationId)}</td>
+                    <td class="py-3.5 px-4 font-semibold text-slate-800">${res.customer}</td>
+                    <td class="py-3.5 px-4 text-xs text-slate-500">${res.createdAt}</td>
+                    <td class="py-3.5 px-4">
+                        <button onclick="releaseReservation('${prod.id}', '${res.id}')" class="text-xs font-bold text-red-600 hover:bg-red-50 px-3 py-1.5 rounded-lg border border-red-200 transition">
+                            فك الحجز
+                        </button>
+                    </td>
+                </tr>
+            `);
+        });
+    });
+
+    tbody.innerHTML = rows.length ? rows.join('') : `<tr><td colspan="7" class="py-8 text-center text-slate-400">لا توجد حجوزات نشطة حالياً</td></tr>`;
+}
+
+window.releaseReservation = async function(prodId, resId) {
+    const prod = state.products.find(p => p.id === prodId);
+    if (!prod) return;
+
+    const updatedReservations = (prod.reservations || []).filter(r => r.id !== resId);
+    if (state.isDemo) {
+        prod.reservations = updatedReservations;
+        saveDemoData();
+    } else {
+        await updateDoc(doc(db, 'products', prodId), { reservations: updatedReservations });
+    }
+    showToast('تم إلغاء الحجز وإعادة القطعة للمخزون المتاح.', 'info');
+};
+
+/**
+ * ============================================================================
+ * 8. INTER-BRANCH TRANSFERS & ATOMIC STOCK TRANSACTIONS
+ * ============================================================================
+ */
+window.openTransferModal = function(preselectedProdId = null) {
+    const prodSelect = document.getElementById('tr-product');
+    prodSelect.innerHTML = state.products.map(p => `<option value="${p.id}">${p.name} (${p.sku})</option>`).join('');
+    if (preselectedProdId) prodSelect.value = preselectedProdId;
+
+    const fromSelect = document.getElementById('tr-from');
+    const toSelect = document.getElementById('tr-to');
+    const locOptions = state.locations.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
+    
+    fromSelect.innerHTML = locOptions;
+    toSelect.innerHTML = locOptions;
+
+    // Default receiver to current user's branch
+    if (state.currentUser.branch_id !== 'all') {
+        toSelect.value = state.currentUser.branch_id;
+        fromSelect.value = state.currentUser.branch_id === 'warehouse' ? 'branch_1' : 'warehouse';
+    } else {
+        fromSelect.value = 'warehouse';
+        toSelect.value = 'branch_1';
+    }
+
+    populateTransferSizes();
+    document.getElementById('modal-transfer').classList.remove('hidden');
+};
+
+window.populateTransferSizes = function() {
+    const prodId = document.getElementById('tr-product').value;
+    const prod = state.products.find(p => p.id === prodId);
+    if (!prod) return;
+    document.getElementById('tr-size').innerHTML = prod.sizes.map(s => `<option value="${s}">${s}</option>`).join('');
+    updateTransferAvailableHint();
+};
+
+window.updateTransferAvailableHint = function() {
+    const prodId = document.getElementById('tr-product').value;
+    const fromLoc = document.getElementById('tr-from').value;
+    const size = document.getElementById('tr-size').value;
+    const prod = state.products.find(p => p.id === prodId);
+    if (!prod) return;
+
+    const avail = getAvailableQty(prod, fromLoc, size);
+    document.getElementById('tr-avail-hint').textContent = `(متاح: ${avail})`;
+};
+
+document.getElementById('form-transfer').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const productId = document.getElementById('tr-product').value;
+    const fromLocation = document.getElementById('tr-from').value;
+    const toLocation = document.getElementById('tr-to').value;
+    const size = document.getElementById('tr-size').value;
+    const qty = parseInt(document.getElementById('tr-qty').value, 10);
+    const notes = document.getElementById('tr-notes').value.trim();
+
+    if (fromLocation === toLocation) {
+        showToast('لا يمكن التحويل من وإلى نفس الفرع!', 'error');
+        return;
+    }
+
+    const prod = state.products.find(p => p.id === productId);
+    const avail = getAvailableQty(prod, fromLocation, size);
+    if (qty <= 0 || qty > avail) {
+        showToast(`الكمية المطلوبة غير متوفرة في ${getLocationName(fromLocation)}!`, 'error');
+        return;
+    }
+
+    const newTransfer = {
+        productId,
+        productName: prod.name,
+        sku: prod.sku,
+        fromLocation,
+        toLocation,
+        size,
+        qty,
+        status: 'pending',
+        notes,
+        requestedBy: state.currentUser.name,
+        createdAt: state.isDemo ? new Date().toLocaleString('ar-EG', { hour12: true }) : serverTimestamp()
+    };
+
+    if (state.isDemo) {
+        newTransfer.id = 'tr_' + Date.now();
+        state.transfers.unshift(newTransfer);
+        saveDemoData();
+    } else {
+        await addDoc(collection(db, 'requests'), newTransfer);
+    }
+
+    closeModal('modal-transfer');
+    document.getElementById('form-transfer').reset();
+    showToast('تم إرسال طلب التحويل بنجاح.', 'success');
+});
+
+window.setTransferFilter = function(filter) {
+    state.transferFilter = filter;
+    document.querySelectorAll('.tf-filter-btn').forEach(btn => {
+        btn.className = 'tf-filter-btn px-4 py-2 rounded-xl text-sm font-semibold bg-white text-slate-600 border border-slate-200';
+    });
+    document.getElementById(`tf-btn-${filter}`).className = 'tf-filter-btn px-4 py-2 rounded-xl text-sm font-bold bg-primary-600 text-white';
+    renderTransfers();
+};
+
+function renderTransfers() {
+    const myBranch = state.currentUser.branch_id;
+    const list = state.transfers.filter(t => {
+        if (state.transferFilter === 'incoming') {
+            return myBranch === 'all' || t.fromLocation === myBranch;
+        }
+        if (state.transferFilter === 'outgoing') {
+            return myBranch === 'all' || t.toLocation === myBranch;
+        }
+        return true;
+    });
+
+    const container = document.getElementById('transfers-list');
+    if (list.length === 0) {
+        container.innerHTML = `<div class="bg-white rounded-2xl p-10 text-center text-slate-400 border border-slate-200">لا توجد طلبات تحويل في هذا القسم</div>`;
+        return;
+    }
+
+    const statusConfig = {
+        pending: { label: 'قيد الانتظار', badge: 'bg-amber-100 text-amber-800 border-amber-200' },
+        approved: { label: 'تمت الموافقة (جاري التجهيز)', badge: 'bg-blue-100 text-blue-800 border-blue-200' },
+        shipped: { label: 'تم الشحن (في الطريق)', badge: 'bg-indigo-100 text-indigo-800 border-indigo-200' },
+        completed: { label: 'مكتمل (تم الاستلام)', badge: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+        rejected: { label: 'مرفوض', badge: 'bg-red-100 text-red-800 border-red-200' }
+    };
+
+    container.innerHTML = list.map(tr => {
+        const st = statusConfig[tr.status] || statusConfig.pending;
+        const canActAsSender = (myBranch === 'all' || myBranch === tr.fromLocation) && state.currentUser.role !== 'staff';
+        const canActAsReceiver = (myBranch === 'all' || myBranch === tr.toLocation);
+
+        return `
+        <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div class="space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-bold px-2.5 py-1 rounded-full border ${st.badge}">${st.label}</span>
+                    <span class="font-bold text-slate-900 text-base">${tr.productName}</span>
+                    <span class="text-xs font-mono text-slate-500">(${tr.sku})</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-3 text-sm text-slate-700">
+                    <span>المقاس: <strong class="bg-slate-100 px-2 py-0.5 rounded">${tr.size}</strong></span>
+                    <span>الكمية: <strong class="text-primary-600">${tr.qty} قطعة</strong></span>
+                    <span class="flex items-center gap-1">
+                        من: <strong>${getLocationName(tr.fromLocation)}</strong>
+                        <i data-lucide="arrow-left" class="w-4 h-4 text-slate-400"></i>
+                        إلى: <strong>${getLocationName(tr.toLocation)}</strong>
+                    </span>
+                </div>
+                ${tr.notes ? `<p class="text-xs text-slate-500">ملاحظة: ${tr.notes}</p>` : ''}
+                <div class="text-[11px] text-slate-400">بواسطة: ${tr.requestedBy}</div>
+            </div>
+
+            <!-- Action Buttons based on Workflow Status & RBAC -->
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+                ${tr.status === 'pending' && canActAsSender ? `
+                    <button onclick="updateTransferStatus('${tr.id}', 'approved')" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white">موافقة</button>
+                    <button onclick="updateTransferStatus('${tr.id}', 'rejected')" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-red-50 hover:bg-red-100 text-red-600 border border-red-200">رفض</button>
+                ` : ''}
+
+                ${tr.status === 'approved' && canActAsSender ? `
+                    <button onclick="updateTransferStatus('${tr.id}', 'shipped')" class="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1">
+                        <i data-lucide="truck" class="w-4 h-4"></i> تأكيد الشحن
+                    </button>
+                ` : ''}
+
+                ${(tr.status === 'shipped' || tr.status === 'approved') && canActAsReceiver ? `
+                    <button onclick="completeTransferAtomic('${tr.id}')" class="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow flex items-center gap-1">
+                        <i data-lucide="check-circle" class="w-4 h-4"></i> تأكيد الاستلام (تحديث الرصيد)
+                    </button>
+                ` : ''}
+            </div>
+        </div>`;
+    }).join('');
+    lucide.createIcons();
+}
+
+window.updateTransferStatus = async function(transferId, newStatus) {
+    if (state.isDemo) {
+        const tr = state.transfers.find(t => t.id === transferId);
+        if (tr) tr.status = newStatus;
+        saveDemoData();
+    } else {
+        await updateDoc(doc(db, 'requests', transferId), { status: newStatus });
+    }
+    showToast('تم تحديث حالة الطلب.', 'info');
+};
+
+/**
+ * ATOMIC TRANSACTION: Deducts stock from Sender & Adds stock to Receiver
+ */
+window.completeTransferAtomic = async function(transferId) {
+    const tr = state.transfers.find(t => t.id === transferId);
+    if (!tr || tr.status === 'completed') return;
+
+    if (state.isDemo) {
+        const prod = state.products.find(p => p.id === tr.productId);
+        if (!prod) return;
+
+        const currentSenderStock = prod.stock?.[tr.fromLocation]?.[tr.size] || 0;
+        if (currentSenderStock < tr.qty) {
+            showToast('خطأ: رصيد الفرع المرسل لم يعد كافياً لإتمام العملية!', 'error');
+            return;
+        }
+
+        // Deduct from sender, add to receiver
+        prod.stock[tr.fromLocation][tr.size] = currentSenderStock - tr.qty;
+        if (!prod.stock[tr.toLocation]) prod.stock[tr.toLocation] = {};
+        prod.stock[tr.toLocation][tr.size] = (prod.stock[tr.toLocation][tr.size] || 0) + tr.qty;
+        
+        tr.status = 'completed';
+        saveDemoData();
+        showToast('تم استلام البضاعة وتحديث أرصدة الفرعين بنجاح!', 'success');
+    } else {
+        try {
+            await runTransaction(db, async (transaction) => {
+                const trRef = doc(db, 'requests', transferId);
+                const prodRef = doc(db, 'products', tr.productId);
+
+                const trSnap = await transaction.get(trRef);
+                const prodSnap = await transaction.get(prodRef);
+
+                if (!trSnap.exists() || !prodSnap.exists()) throw "المستند غير موجود";
+                if (trSnap.data().status === 'completed') throw "تم إتمام هذا الطلب مسبقاً";
+
+                const stock = prodSnap.data().stock || {};
+                const senderQty = stock[tr.fromLocation]?.[tr.size] || 0;
+
+                if (senderQty < tr.qty) throw "الرصيد في الفرع المرسل غير كافٍ";
+
+                if (!stock[tr.fromLocation]) stock[tr.fromLocation] = {};
+                if (!stock[tr.toLocation]) stock[tr.toLocation] = {};
+
+                stock[tr.fromLocation][tr.size] = senderQty - tr.qty;
+                stock[tr.toLocation][tr.size] = (stock[tr.toLocation][tr.size] || 0) + tr.qty;
+
+                transaction.update(prodRef, { stock });
+                transaction.update(trRef, { status: 'completed' });
+            });
+            showToast('تمت عملية النقل وتحديث قاعدة البيانات بنجاح!', 'success');
+        } catch (err) {
+            showToast('فشلت العملية: ' + err, 'error');
+        }
+    }
+};
+
+/**
+ * ============================================================================
+ * 9. ADMIN & MANAGER CONTROL PANEL (PRODUCTS, OFFERS, SIZES, STOCK)
+ * ============================================================================
+ */
+function renderAdminTable() {
+    const tbody = document.getElementById('admin-products-body');
+    const isSuper = state.currentUser.role === 'super_admin';
+
+    tbody.innerHTML = state.products.map(prod => `
+        <tr class="hover:bg-slate-50">
+            <td class="py-3.5 px-4">
+                <div class="flex items-center gap-3">
+                    <img src="${prod.image || 'https://placehold.co/80'}" class="w-10 h-10 rounded-lg object-cover bg-slate-100">
+                    <div>
+                        <div class="font-bold text-slate-900">${prod.name}</div>
+                        <div class="text-xs font-mono text-slate-500">${prod.sku}</div>
+                    </div>
+                </div>
+            </td>
+            <td class="py-3.5 px-4">
+                ${prod.isOffer ? `
+                    <span class="font-bold text-rose-600">${prod.offerPrice} ج.م</span>
+                    <span class="text-xs line-through text-slate-400 block">${prod.price} ج.م</span>
+                ` : `<span class="font-bold text-slate-800">${prod.price} ج.م</span>`}
+            </td>
+            <td class="py-3.5 px-4">
+                <div class="flex flex-wrap gap-1">
+                    ${prod.sizes.map(s => `<span class="bg-slate-100 text-slate-700 text-xs font-bold px-2 py-0.5 rounded">${s}</span>`).join('')}
+                </div>
+            </td>
+            <td class="py-3.5 px-4">
+                <button onclick="openStockModal('${prod.id}')" class="bg-primary-50 hover:bg-primary-100 text-primary-700 font-bold text-xs px-3 py-1.5 rounded-lg border border-primary-200 transition">
+                    تعديل الكميات
+                </button>
+            </td>
+            <td class="py-3.5 px-4">
+                ${isSuper ? `
+                    <div class="flex items-center gap-2">
+                        <button onclick="openProductModal('${prod.id}')" title="تعديل المنتج والعرض" class="p-1.5 text-slate-600 hover:text-primary-600 hover:bg-primary-50 rounded-lg">
+                            <i data-lucide="edit-3" class="w-4 h-4"></i>
+                        </button>
+                        <button onclick="deleteProduct('${prod.id}')" title="حذف المنتج" class="p-1.5 text-slate-600 hover:text-red-600 hover:bg-red-50 rounded-lg">
+                            <i data-lucide="trash-2" class="w-4 h-4"></i>
+                        </button>
+                    </div>
+                ` : `<span class="text-xs text-slate-400">للمدير العام فقط</span>`}
+            </td>
+        </tr>
+    `).join('');
+    lucide.createIcons();
+}
+
+window.openProductModal = function(prodId = null) {
+    const form = document.getElementById('form-product');
+    form.reset();
+    document.getElementById('prod-id').value = prodId || '';
+    document.getElementById('modal-product-title').textContent = prodId ? 'تعديل المنتج والعرض' : 'إضافة منتج جديد';
+
+    if (prodId) {
+        const prod = state.products.find(p => p.id === prodId);
+        if (prod) {
+            document.getElementById('prod-name').value = prod.name;
+            document.getElementById('prod-sku').value = prod.sku;
+            document.getElementById('prod-image').value = prod.image || '';
+            document.getElementById('prod-price').value = prod.price;
+            document.getElementById('prod-offer-price').value = prod.offerPrice || '';
+            document.getElementById('prod-sizes').value = prod.sizes.join(', ');
+        }
+    }
+    document.getElementById('modal-product').classList.remove('hidden');
+};
+
+document.getElementById('form-product').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prodId = document.getElementById('prod-id').value;
+    const name = document.getElementById('prod-name').value.trim();
+    const sku = document.getElementById('prod-sku').value.trim();
+    const image = document.getElementById('prod-image').value.trim();
+    const price = parseFloat(document.getElementById('prod-price').value);
+    const offerRaw = document.getElementById('prod-offer-price').value;
+    const offerPrice = offerRaw ? parseFloat(offerRaw) : null;
+    const isOffer = offerPrice !== null && offerPrice > 0 && offerPrice < price;
+    const sizes = document.getElementById('prod-sizes').value.split(',').map(s => s.trim()).filter(Boolean);
+
+    if (sizes.length === 0) {
+        showToast('يجب إدخال مقاس واحد على الأقل.', 'error');
+        return;
+    }
+
+    if (prodId) {
+        // Update Existing
+        const existing = state.products.find(p => p.id === prodId);
+        const updatedData = { name, sku, image, price, offerPrice, isOffer, sizes };
+        if (state.isDemo) {
+            Object.assign(existing, updatedData);
+            saveDemoData();
+        } else {
+            await updateDoc(doc(db, 'products', prodId), updatedData);
+        }
+        showToast('تم تحديث بيانات المنتج بنجاح.', 'success');
+    } else {
+        // Create New with 0 initial stock across locations
+        const initialStock = {};
+        state.locations.forEach(loc => {
+            initialStock[loc.id] = {};
+            sizes.forEach(sz => initialStock[loc.id][sz] = 0);
+        });
+
+        const newProd = {
+            name, sku, image, price, offerPrice, isOffer, sizes,
+            stock: initialStock,
+            reservations: []
+        };
+
+        if (state.isDemo) {
+            newProd.id = 'prod_' + Date.now();
+            state.products.unshift(newProd);
+            saveDemoData();
+        } else {
+            await addDoc(collection(db, 'products'), newProd);
+        }
+        showToast('تم إضافة المنتج الجديد بنجاح.', 'success');
+    }
+
+    closeModal('modal-product');
+});
+
+window.deleteProduct = async function(prodId) {
+    if (!confirm('هل أنت متأكد من حذف هذا المنتج نهائياً؟')) return;
+    if (state.isDemo) {
+        state.products = state.products.filter(p => p.id !== prodId);
+        saveDemoData();
+    } else {
+        await deleteDoc(doc(db, 'products', prodId));
+    }
+    showToast('تم حذف المنتج.', 'info');
+};
+
+// Stock Editor Modal (Respects Manager's assigned branch_id)
+window.openStockModal = function(prodId) {
+    const prod = state.products.find(p => p.id === prodId);
+    if (!prod) return;
+
+    document.getElementById('stock-prod-id').value = prod.id;
+    document.getElementById('stock-modal-subtitle').textContent = `${prod.name} (${prod.sku})`;
+
+    const userBranch = state.currentUser.branch_id;
+    const editableLocations = userBranch === 'all' 
+        ? state.locations 
+        : state.locations.filter(l => l.id === userBranch);
+
+    const container = document.getElementById('stock-matrix-inputs');
+    container.innerHTML = editableLocations.map(loc => `
+        <div class="bg-slate-50 p-4 rounded-xl border border-slate-200">
+            <h4 class="font-bold text-sm text-slate-800 mb-3">${loc.name}</h4>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                ${prod.sizes.map(sz => {
+                    const currentVal = prod.stock?.[loc.id]?.[sz] || 0;
+                    return `
+                    <div>
+                        <label class="block text-xs font-bold text-slate-600 mb-1">مقاس ${sz}</label>
+                        <input type="number" min="0" data-loc="${loc.id}" data-size="${sz}" value="${currentVal}"
+                            class="stock-qty-input w-full p-2 bg-white border border-slate-300 rounded-lg text-sm font-bold text-center">
+                    </div>`;
+                }).join('')}
+            </div>
+        </div>
+    `).join('');
+
+    document.getElementById('modal-stock').classList.remove('hidden');
+};
+
+document.getElementById('form-stock').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prodId = document.getElementById('stock-prod-id').value;
+    const prod = state.products.find(p => p.id === prodId);
+    if (!prod) return;
+
+    const updatedStock = JSON.parse(JSON.stringify(prod.stock || {}));
+    document.querySelectorAll('.stock-qty-input').forEach(input => {
+        const loc = input.dataset.loc;
+        const sz = input.dataset.size;
+        const val = parseInt(input.value, 10) || 0;
+        if (!updatedStock[loc]) updatedStock[loc] = {};
+        updatedStock[loc][sz] = val;
+    });
+
+    if (state.isDemo) {
+        prod.stock = updatedStock;
+        saveDemoData();
+    } else {
+        await updateDoc(doc(db, 'products', prodId), { stock: updatedStock });
+    }
+
+    closeModal('modal-stock');
+    showToast('تم تحديث أرصدة المخزون بنجاح.', 'success');
+});
+
+/**
+ * ============================================================================
+ * 10. UI NAVIGATION & NOTIFICATIONS
+ * ============================================================================
+ */
+window.switchTab = function(tabName) {
+    ['inventory', 'transfers', 'reservations', 'admin'].forEach(t => {
+        document.getElementById(`view-${t}`).classList.add('hidden');
+        const btn = document.getElementById(`tab-btn-${t}`);
+        btn.classList.remove('border-primary-600', 'text-primary-600', 'font-bold');
+        btn.classList.add('border-transparent', 'text-slate-600', 'font-semibold');
+    });
+
+    document.getElementById(`view-${tabName}`).classList.remove('hidden');
+    const activeBtn = document.getElementById(`tab-btn-${tabName}`);
+    activeBtn.classList.remove('border-transparent', 'text-slate-600', 'font-semibold');
+    activeBtn.classList.add('border-primary-600', 'text-primary-600', 'font-bold');
+};
+
+window.closeModal = function(modalId) {
+    document.getElementById(modalId).classList.add('hidden');
+};
+
+function showToast(message, type = 'info') {
+    const colors = {
+        success: 'bg-emerald-600 text-white',
+        error: 'bg-red-600 text-white',
+        warning: 'bg-amber-500 text-white',
+        info: 'bg-slate-800 text-white'
+    };
+    const toast = document.createElement('div');
+    toast.className = `${colors[type]} px-4 py-3 rounded-xl shadow-lg text-sm font-bold flex items-center gap-2 transition-all duration-300 transform translate-y-2 opacity-0`;
+    toast.textContent = message;
+    
+    const container = document.getElementById('toast-container');
+    container.appendChild(toast);
+    
+    requestAnimationFrame(() => {
+        toast.classList.remove('translate-y-2', 'opacity-0');
+    });
+
+    setTimeout(() => {
+        toast.classList.add('opacity-0');
+        setTimeout(() => toast.remove(), 300);
+    }, 3500);
+}
