@@ -1,0 +1,43 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper functions to read user role and assigned branch
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isSuperAdmin() {
+      return isSignedIn() && getUserData().role == 'super_admin';
+    }
+    function isManager() {
+      return isSignedIn() && getUserData().role == 'manager';
+    }
+
+    // Users collection: Users can read their own profile; only Super Admin manages roles
+    match /users/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isSuperAdmin());
+      allow write: if isSuperAdmin();
+    }
+
+    // Products collection:
+    // - All authenticated staff can read inventory
+    // - Super Admin has full write access
+    // - Managers & Staff can update (for reservations, stock adjustments, and atomic transfers)
+    match /products/{productId} {
+      allow read: if isSignedIn();
+      allow create, delete: if isSuperAdmin();
+      allow update: if isSignedIn();
+    }
+
+    // Inter-branch Transfer Requests:
+    // - Any authenticated user can read and create transfer requests
+    // - Updates allowed for status transitions and atomic completions
+    match /requests/{requestId} {
+      allow read, create, update: if isSignedIn();
+      allow delete: if isSuperAdmin();
+    }
+  }
+}
