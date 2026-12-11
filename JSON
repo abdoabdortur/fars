@@ -1,0 +1,6 @@
+{
+  "name": "أحمد محمد",
+  "email": "manager1@store.com",
+  "role": "manager",        // "super_admin" | "manager" | "staff"
+  "branch_id": "branch_1"   // "all" | "warehouse" | "branch_1" | "branch_2"
+}
