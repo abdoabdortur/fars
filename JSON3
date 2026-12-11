@@ -1,0 +1,23 @@
+{
+  "name": "جاكيت جلد كلاسيك",
+  "sku": "JKT-101",
+  "image": "https://...",
+  "price": 1800,
+  "offerPrice": 1350,
+  "isOffer": true,
+  "sizes": ["M", "L", "XL"],
+  "stock": {
+    "warehouse": { "M": 15, "L": 20, "XL": 12 },
+    "branch_1": { "M": 2, "L": 1, "XL": 3 }
+  },
+  "reservations": [
+    {
+      "id": "res_101",
+      "locationId": "branch_1",
+      "size": "L",
+      "qty": 1,
+      "customer": "عميل أ. طارق",
+      "createdAt": "2026-12-10 14:30"
+    }
+  ]
+}
